@@ -56,7 +56,8 @@ def _edit(arguments: Dict[str, Any]) -> str:
     new = str(arguments.get("new_string") or "")
     if not old:
         raise ValueError("old_string must be non-empty")
-    text = path.read_text(encoding="utf-8", errors="replace")
+    # surrogateescape keeps bytes that are not valid UTF-8 unchanged on write.
+    text = path.read_bytes().decode("utf-8", errors="surrogateescape")
     count = text.count(old)
     replace_all = _truthy(arguments.get("replace_all"))
     if count == 0:
@@ -67,7 +68,7 @@ def _edit(arguments: Dict[str, Any]) -> str:
             "more specific old_string"
         )
     updated = text.replace(old, new) if replace_all else text.replace(old, new, 1)
-    path.write_text(updated, encoding="utf-8")
+    path.write_bytes(updated.encode("utf-8", errors="surrogateescape"))
     changed = count if replace_all else 1
     suffix = "s" if changed != 1 else ""
     return f"Edited {_display(path)} ({changed} replacement{suffix})."
@@ -123,8 +124,9 @@ def _timeout_seconds(arguments: Dict[str, Any]) -> float:
     raw = arguments.get("timeout")
     if raw is None:
         return float(_int_env("LEAF_BASH_TIMEOUT_SEC", 120))
-    value = float(raw)
-    return max(0.1, value / 1000.0 if value > 1000 else value)
+    # The Bash schema documents ``timeout`` in seconds; ``timeout_ms`` is the
+    # only millisecond form.
+    return max(0.1, float(raw))
 
 
 def _path(arguments: Dict[str, Any], key: str) -> Path:

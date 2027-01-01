@@ -26,6 +26,21 @@ jobs:
           cache: pip
           cache-dependency-path: pyproject.toml
 
+      # ubuntu-latest is Ubuntu 26.04 since the Nov 2026 migration, and it ships
+      # the Rust uutils coreutils. The runtime requires GNU coreutils, and the
+      # probe tests check it against the host tools, so switch the runner to
+      # GNU coreutils when the image offers that package.
+      - name: Use GNU coreutils
+        run: |
+          sudo apt-get update -qq
+          if apt-cache show coreutils-from-gnu >/dev/null 2>&1; then
+            sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq \
+              --no-install-recommends --allow-remove-essential \
+              coreutils-from-gnu coreutils-from-uutils-
+          fi
+          timeout --version | head -n 1
+          dd --version | head -n 1
+
       - name: Install test dependencies
         run: python -m pip install --editable ".[dev]"
 

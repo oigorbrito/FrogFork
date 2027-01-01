@@ -35,6 +35,7 @@ def run_evaluation(config: EvalConfig) -> dict[str, Any]:
     output_dir = config.output_dir.expanduser()
     output_dir.mkdir(parents=True, exist_ok=True)
     results_path = output_dir / "results.jsonl"
+    _repair_results_tail(results_path)
     _write_json(output_dir / "config.json", _config_dict(config))
 
     tasks = load_dataset(
@@ -256,6 +257,7 @@ def _run_job(
                 (task_dir / f"generated_seed-{seed}.patch").write_text(
                     patch,
                     encoding="utf-8",
+                    errors="surrogateescape",
                 )
             return {
                 "instance_id": instance_id,
@@ -373,6 +375,44 @@ def _read_results(path: Path) -> list[dict[str, Any]]:
             if line.strip():
                 rows.append(json.loads(line))
     return rows
+
+
+def _repair_results_tail(path: Path) -> None:
+    """Drop a final line cut short by an interrupted append.
+
+    Results are appended one JSON line at a time, so only the last line can be
+    incomplete. The removed bytes are kept in ``<name>.truncated`` for audit.
+    """
+    if not path.is_file():
+        return
+    with path.open("rb+") as stream:
+        size = stream.seek(0, os.SEEK_END)
+        if size == 0:
+            return
+        stream.seek(size - 1)
+        if stream.read(1) == b"\n":
+            return
+        stream.seek(0)
+        data = stream.read()
+        start = data.rfind(b"\n") + 1
+        tail = data[start:]
+        try:
+            complete = isinstance(json.loads(tail), dict)
+        except ValueError:
+            complete = False
+        if complete:
+            stream.seek(0, os.SEEK_END)
+            stream.write(b"\n")
+            return
+        with path.with_name(f"{path.name}.truncated").open("ab") as backup:
+            backup.write(tail + b"\n")
+        stream.truncate(start)
+    logger.warning(
+        "Removed an incomplete final line (%d bytes) from %s; it was saved to %s",
+        len(tail),
+        path,
+        path.with_name(f"{path.name}.truncated"),
+    )
 
 
 def _write_json(path: Path, value: Any) -> None:

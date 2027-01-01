@@ -721,3 +721,75 @@ def test_run_job_reports_verifier_failure_after_query_retry(
     assert "model unavailable" in result["error"]
     assert "negative reward" in result["error"]
     assert len(created) == len(closed) == 2
+
+
+def _result_line(instance_id: str, reward: int = 1) -> str:
+    return json.dumps(
+        {"instance_id": instance_id, "seed": 0, "status": "completed", "reward": reward}
+    )
+
+
+def test_resume_survives_a_final_line_cut_by_an_interrupted_write(
+    tmp_path, monkeypatch
+) -> None:
+    config = _config(tmp_path)
+    monkeypatch.setenv("TEST_MODEL_KEY", "secret")
+    results = tmp_path / "results.jsonl"
+    cut = _result_line("task-b")[:25]
+    results.write_text(_result_line("task-a") + "\n" + cut, encoding="utf-8")
+    monkeypatch.setattr(
+        runner,
+        "load_dataset",
+        lambda *args, **kwargs: [{"instance_id": "task-a"}, {"instance_id": "task-b"}],
+    )
+    ran = []
+
+    def run_job(config, task, seed, api_key, stop_event):
+        ran.append(task["instance_id"])
+        return {
+            "instance_id": task["instance_id"],
+            "seed": seed,
+            "status": "completed",
+            "reward": 0,
+        }
+
+    monkeypatch.setattr(runner, "_run_job", run_job)
+
+    summary = runner.run_evaluation(config)
+
+    assert ran == ["task-b"]
+    assert summary["jobs_recorded"] == 2
+    lines = results.read_text(encoding="utf-8").splitlines()
+    assert [json.loads(line)["instance_id"] for line in lines] == ["task-a", "task-b"]
+    assert (tmp_path / "results.jsonl.truncated").read_text() == cut + "\n"
+
+
+def test_results_tail_repair_keeps_a_complete_line_without_newline(tmp_path) -> None:
+    results = tmp_path / "results.jsonl"
+    results.write_text(_result_line("task-a"), encoding="utf-8")
+
+    runner._repair_results_tail(results)
+
+    assert results.read_text(encoding="utf-8") == _result_line("task-a") + "\n"
+    assert not (tmp_path / "results.jsonl.truncated").exists()
+
+
+@pytest.mark.parametrize("content", [None, "", "complete\n"])
+def test_results_tail_repair_leaves_intact_files_alone(tmp_path, content) -> None:
+    results = tmp_path / "results.jsonl"
+    if content is not None:
+        results.write_text(content, encoding="utf-8")
+
+    runner._repair_results_tail(results)
+
+    assert (results.read_text() if results.exists() else None) == content
+
+
+def test_corruption_before_the_last_line_is_not_hidden(tmp_path) -> None:
+    results = tmp_path / "results.jsonl"
+    results.write_text("{broken\n" + _result_line("task-a") + "\n", encoding="utf-8")
+
+    runner._repair_results_tail(results)
+
+    with pytest.raises(json.JSONDecodeError):
+        runner._read_results(results)

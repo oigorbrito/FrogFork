@@ -538,3 +538,51 @@ def test_load_patch_eval_verified_builds_isolated_tasks(
     assert tasks[0]["hide_workspace_payload"] is True
     assert tasks[0]["resources"] == {"cpu": "1", "memory": "4G", "storage": "20G"}
     assert "Command injection." in tasks[0]["instruction"]
+
+
+def test_materialize_source_waits_for_another_process_holding_the_cache(
+    tmp_path, monkeypatch
+) -> None:
+    import fcntl
+    import hashlib
+    import threading
+
+    source = DatasetSource(
+        name="locked",
+        display_name="Locked",
+        source_url="https://example.test/locked.git",
+        revision="e" * 40,
+        subpath=".",
+        pod_prefix="locked",
+    )
+    calls = []
+
+    def fake_git(root, *args, env, capture=False):
+        calls.append(args)
+        if args[0] == "init":
+            (root / ".git").mkdir()
+        return source.revision if args[:2] == ("rev-parse", "HEAD") else ""
+
+    monkeypatch.setattr(harbor, "_git", fake_git)
+    parent = tmp_path / hashlib.sha256(source.source_url.encode()).hexdigest()
+    parent.mkdir()
+    result = {}
+    with (parent / f".{source.revision}.lock").open("a") as other_process:
+        fcntl.flock(other_process, fcntl.LOCK_EX)
+        worker = threading.Thread(
+            target=lambda: result.setdefault(
+                "path", materialize_source(source, tmp_path)
+            )
+        )
+        worker.start()
+        worker.join(timeout=0.5)
+        assert worker.is_alive()
+        assert calls == []
+        # The other process finishes the same revision while holding the lock.
+        finished = parent / source.revision
+        finished.mkdir()
+        (finished / ".frognano-source").write_text(f"{source.revision}\n")
+    worker.join(timeout=5)
+
+    assert result["path"] == finished
+    assert calls == []

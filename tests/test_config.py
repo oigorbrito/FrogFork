@@ -438,3 +438,54 @@ def test_config_requires_wandb_entity_and_project() -> None:
 
     with pytest.raises(ValueError, match="wandb.entity and wandb.project"):
         EvalConfig.from_dict(raw)
+
+
+def test_empty_environment_variable_uses_the_default(tmp_path, monkeypatch) -> None:
+    from frognano.config import _expand
+
+    monkeypatch.setenv("FROGNANO_MAX_WORKERS", "")
+    monkeypatch.delenv("FROGNANO_UNSET", raising=False)
+    monkeypatch.setenv("FROGNANO_SET", "7")
+
+    assert _expand("${FROGNANO_MAX_WORKERS:-150}") == "150"
+    assert _expand("${FROGNANO_UNSET:-150}") == "150"
+    assert _expand("${FROGNANO_SET:-150}") == "7"
+    assert _expand("${FROGNANO_MAX_WORKERS}") == ""
+
+
+def test_packaged_config_accepts_empty_worker_override(monkeypatch) -> None:
+    monkeypatch.setenv("FROGNANO_MAX_WORKERS", "")
+    monkeypatch.setenv("FROGNANO_MODEL_NAME", "model")
+    monkeypatch.setenv("FROGNANO_MODEL_BASE_URL", "http://model/v1")
+
+    config = load_config("swebench-verified")
+
+    assert config.max_workers == 150
+
+
+@pytest.mark.parametrize(
+    "value,expected",
+    [(True, True), ("true", True), ("1", True), ("", False), ("false", False)],
+)
+def test_kubernetes_hardening_flags_parse_booleans(value, expected) -> None:
+    config = KubernetesConfig.from_dict(
+        {
+            "automount_service_account_token": value,
+            "allow_privilege_escalation": value,
+        }
+    )
+
+    assert config.automount_service_account_token is expected
+    assert config.allow_privilege_escalation is expected
+
+
+def test_kubernetes_hardening_is_on_by_default() -> None:
+    config = KubernetesConfig.from_dict({})
+
+    assert config.automount_service_account_token is False
+    assert config.allow_privilege_escalation is False
+
+
+def test_kubernetes_hardening_flags_reject_unclear_values() -> None:
+    with pytest.raises(ValueError, match="expected a boolean"):
+        KubernetesConfig.from_dict({"allow_privilege_escalation": "maybe"})

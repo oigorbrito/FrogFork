@@ -560,6 +560,11 @@ def test_coreutils_installation_uses_supported_manager(tmp_path, manager, exit_c
             "#!/bin/sh\n" f"printf '{manager} %s\\n' \"$*\"\n" f"exit {exit_code}\n"
         )
         executable.chmod(0o755)
+    if manager == "apt-get":
+        # An image without coreutils-from-gnu, such as Ubuntu 24.04 or Debian.
+        apt_cache = tmp_path / "apt-cache"
+        apt_cache.write_text("#!/bin/sh\nexit 100\n")
+        apt_cache.chmod(0o755)
     result = subprocess.run(
         ["/bin/sh", "-c", _INSTALL_COREUTILS],
         env={"PATH": str(tmp_path)},
@@ -1104,3 +1109,102 @@ def test_unavailable_workdir_is_a_nonzero_shell_result(runtime, tmp_path):
     )
     assert code != 0
     assert "should-not-run" not in output
+
+
+@pytest.mark.parametrize("install_code", [0, 1])
+def test_coreutils_installation_replaces_uutils_with_gnu(tmp_path, install_code):
+    # Ubuntu 25.10+ installs the Rust uutils as "coreutils"; installing that
+    # package again leaves the tools that the probe rejects in place.
+    (tmp_path / "apt-get").write_text(
+        "#!/bin/sh\nprintf 'apt-get %s\\n' \"$*\"\n"
+        f'if [ "$1" = install ]; then exit {install_code}; fi\n'
+    )
+    (tmp_path / "apt-cache").write_text(
+        '#!/bin/sh\n[ "$*" = "show coreutils-from-gnu" ]\n'
+    )
+    for name in ("apt-get", "apt-cache"):
+        (tmp_path / name).chmod(0o755)
+
+    result = subprocess.run(
+        ["/bin/sh", "-c", _INSTALL_COREUTILS],
+        env={"PATH": str(tmp_path)},
+        capture_output=True,
+        text=True,
+        timeout=10,
+        check=False,
+    )
+
+    assert result.returncode == install_code
+    assert result.stdout == (
+        "apt-get update -qq\n"
+        "apt-get install -y -qq --no-install-recommends --allow-remove-essential "
+        "coreutils-from-gnu coreutils-from-uutils-\n"
+    )
+
+
+def test_coreutils_probe_rejects_uutils(tmp_path):
+    for name in (
+        "timeout",
+        "cat",
+        "dd",
+        "head",
+        "base64",
+        "sha256sum",
+        "wc",
+        "mkdir",
+        "mv",
+        "rm",
+    ):
+        path = tmp_path / name
+        path.write_text(f"#!/bin/sh\nprintf '{name} (uutils coreutils) 0.10.0\\n'\n")
+        path.chmod(0o755)
+
+    result = subprocess.run(
+        ["/bin/bash", "-c", _CHECK_COREUTILS],
+        env={"PATH": str(tmp_path)},
+        capture_output=True,
+        text=True,
+        timeout=10,
+        check=False,
+    )
+
+    assert result.returncode == 1
+    assert "is not GNU coreutils: timeout (uutils coreutils)" in result.stderr
+
+
+def test_patch_capture_keeps_bytes_that_are_not_utf8(runtime, tmp_path):
+    runtime._stream = lambda *args, **kwargs: LocalExecResponse(kwargs["command"])
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    env = {
+        "GIT_AUTHOR_NAME": "t",
+        "GIT_AUTHOR_EMAIL": "t@example.test",
+        "GIT_COMMITTER_NAME": "t",
+        "GIT_COMMITTER_EMAIL": "t@example.test",
+        "GIT_CONFIG_GLOBAL": "/dev/null",
+        "PATH": "/usr/bin:/bin",
+    }
+    for command in (["init", "-q"], ["config", "core.autocrlf", "false"]):
+        subprocess.run(["git", "-C", str(repo), *command], check=True, env=env)
+    source = repo / "legacy.py"
+    source.write_bytes("nome = 'Jos\u00e9'\n".encode("latin-1"))
+    subprocess.run(["git", "-C", str(repo), "add", "-A"], check=True, env=env)
+    subprocess.run(
+        ["git", "-C", str(repo), "commit", "-qm", "base"], check=True, env=env
+    )
+    source.write_bytes("nome = 'Jo\u00e3o'\n".encode("latin-1"))
+    runtime.task["repo_path"] = str(repo)
+    runtime._has_git_checkout = lambda: True
+
+    patch = runtime.get_patch()
+    patch_file = tmp_path / "fix.patch"
+    patch_file.write_text(patch, encoding="utf-8", errors="surrogateescape")
+    subprocess.run(["git", "-C", str(repo), "checkout", "-q", "--", "."], check=True)
+    applied = subprocess.run(
+        ["git", "-C", str(repo), "apply", str(patch_file)],
+        capture_output=True,
+        check=False,
+    )
+
+    assert applied.returncode == 0, applied.stderr
+    assert source.read_bytes() == "nome = 'Jo\u00e3o'\n".encode("latin-1")

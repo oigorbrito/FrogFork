@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import fcntl
 import hashlib
 import json
 import os
@@ -102,9 +103,27 @@ def materialize_source(source: DatasetSource, cache_dir: Path) -> Path:
     if marker.is_file() and marker.read_text().strip() == revision:
         if selected.is_dir():
             return selected
+    root.parent.mkdir(parents=True, exist_ok=True)
+    # Another process may be materializing or reading the same revision; hold
+    # an exclusive lock so it never sees a half-written or deleted cache.
+    with (root.parent / f".{root.name}.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        return _materialize_locked(source, root, selected, marker, revision)
+
+
+def _materialize_locked(
+    source: DatasetSource,
+    root: Path,
+    selected: Path,
+    marker: Path,
+    revision: str,
+) -> Path:
+    root_dataset = source.subpath in {"", "."}
+    if marker.is_file() and marker.read_text().strip() == revision:
+        if selected.is_dir():
+            return selected
     if root.exists():
         shutil.rmtree(root)
-    root.parent.mkdir(parents=True, exist_ok=True)
     stage = root.with_name(f".{root.name}.tmp-{os.getpid()}")
     if stage.exists():
         shutil.rmtree(stage)
