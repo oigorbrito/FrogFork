@@ -84,9 +84,11 @@ def test_get_patch_resets_index_after_capture() -> None:
     runtime = object.__new__(KubernetesTaskRuntime)
     runtime.task = {"repo_path": "/testbed"}
     commands = []
+    timeouts = []
 
     def run(command, *, timeout=120, workdir=None, errors="replace"):
         commands.append((command, errors))
+        timeouts.append(timeout)
         return "diff --git a/file b/file", 0
 
     runtime.run = run
@@ -94,6 +96,8 @@ def test_get_patch_resets_index_after_capture() -> None:
     assert runtime.get_patch().startswith("diff --git")
     assert "git -C /testbed reset --mixed HEAD" in commands[0][0]
     assert commands[0][1] == "surrogateescape"
+    # A finished agent run must not be discarded by the 120 s command default.
+    assert timeouts[0] >= 600
 
 
 @pytest.mark.parametrize(
@@ -266,8 +270,11 @@ def test_compute_reward_stages_new_files_before_verifier(tmp_path) -> None:
         "verifier_timeout_sec": 10,
     }
     runtime.copy_to_container = lambda *args: None
+    staging_timeouts = []
 
     def run(command, **kwargs):
+        if command == "git add -A":
+            staging_timeouts.append(kwargs.get("timeout", 120))
         if command in {"git add -A", "bash /tests/test.sh"}:
             actual = "git clean -fd" if command.startswith("bash") else command
             subprocess.run(["bash", "-c", actual], cwd=tmp_path, check=True)
@@ -279,6 +286,8 @@ def test_compute_reward_stages_new_files_before_verifier(tmp_path) -> None:
 
     assert runtime.compute_reward()[0] == 1
     assert new_file.read_text(encoding="utf-8") == "value = 1\n"
+    # Staging the finished workspace gets the same budget as patch capture.
+    assert staging_timeouts == [600]
 
 
 @pytest.mark.parametrize("exit_code,expected_reward", [(0, 1.0), (1, 0.0)])
