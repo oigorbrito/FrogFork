@@ -125,6 +125,60 @@ Set `max_workers_per_seed` for separate per-seed pools; their combined capacity
 must not exceed `max_workers`. An `image_digest_lock` JSON file can pin task
 images using an `images` list of `task_id`/`digest` pairs.
 
+## Run on one machine with Docker
+
+Evaluations can run without a Kubernetes cluster. Select the Docker runtime in
+a copied configuration, or with `--runtime docker`:
+
+```yaml
+runtime: docker
+docker:
+  cli: docker            # or podman
+  # image_registry: mirror.local:5000
+```
+
+```bash
+frognano-eval run --config eval.yaml --runtime docker
+```
+
+Each task attempt runs in one local container with `NET_RAW` dropped,
+`no-new-privileges`, Docker's default seccomp profile, a PID limit, the task's
+CPU and memory limits, and a lifetime of the agent and verifier budgets plus
+600 seconds. No Kubernetes credentials exist in the container. Docker has no
+portable per-container disk limit, so the pod's 20G ephemeral-storage limit
+does not apply. `no-network` tasks are disconnected from every container
+network after setup and must pass the same egress probe as on Kubernetes.
+Public tasks use the `bridge` network, which can reach the host's local
+network. Lower `max_workers` to what the machine can hold; the presets use 150.
+
+Optional `docker` settings: `network`, `memory_limit`, `container_lifetime_sec`,
+`pull` (`missing`, `always`, `never`), `pids_limit`,
+`allow_privilege_escalation`, `start_timeout_sec`, `keep_containers` and `labels`.
+
+## Local model servers
+
+Leaf records the model's thinking whether the endpoint returns it as
+`reasoning_content` (SGLang) or `reasoning` (Ollama), and ends an episode as
+`max_context_len` on Ollama's and llama.cpp's context-overflow errors. Two
+`model` settings help with a local server:
+
+```yaml
+model:
+  name: frognano-4b
+  base_url: http://127.0.0.1:11434/v1
+  reasoning_history_field: reasoning  # send earlier thinking back as Ollama reads it
+  max_concurrent_requests: 2          # requests in flight across all workers
+```
+
+With `max_concurrent_requests`, time a request waits for a free slot is not
+charged to the agent's time budget and is reported as `queue_wait_sec` in the
+trajectory. Set it no higher than the server's parallel slots; waiting inside
+the server is not measured. The defaults keep the published SGLang protocol.
+Long queues can outlast the pod or container lifetime, so raise
+`kubernetes.pod_lifetime_sec` or `docker.container_lifetime_sec` accordingly.
+Scores from quantized or differently served checkpoints are not comparable
+with the published numbers.
+
 ## Results and recovery
 
 Each benchmark writes its own subdirectory under `FROGNANO_OUTPUT_ROOT`:
