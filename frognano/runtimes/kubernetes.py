@@ -61,16 +61,59 @@ fi
 printf 'GNU coreutils verified\n'
 """
 
+# Ubuntu 25.10+ ships the Rust uutils implementation as the default
+# ``coreutils``; ``coreutils-from-gnu`` switches those images back to GNU.
 _INSTALL_COREUTILS = (
     "if command -v apt-get >/dev/null 2>&1; then "
     "apt-get update -qq && "
+    "if apt-cache show coreutils-from-gnu >/dev/null 2>&1; then "
     "DEBIAN_FRONTEND=noninteractive apt-get install "
-    "-y -qq --no-install-recommends coreutils; "
+    "-y -qq --no-install-recommends --allow-remove-essential "
+    "coreutils-from-gnu coreutils-from-uutils-; "
+    "else DEBIAN_FRONTEND=noninteractive apt-get install "
+    "-y -qq --no-install-recommends coreutils; fi; "
     "elif command -v apk >/dev/null 2>&1; then "
     "apk add --no-cache coreutils; "
     "else echo 'No supported GNU coreutils package manager (apt-get or apk)' "
     ">&2; exit 1; fi"
 )
+
+_EGRESS_VERIFY_TIMEOUT = 30
+_EGRESS_VERIFY_INTERVAL = 2
+
+# Prints "egress blocked" when no TCP connection to the targets succeeds. The
+# targets default to two public addresses and the cluster API service.
+_EGRESS_PROBE = r"""
+set -u
+probe() {
+    timeout 3 /bin/bash -c 'exec 3<>"/dev/tcp/$1/$2"' frognano-egress \
+        "${1%:*}" "${1##*:}" >/dev/null 2>&1
+}
+if [ "$#" -gt 0 ]; then
+    targets="$*"
+else
+    targets="1.1.1.1:443 8.8.8.8:53"
+    if [ -n "${KUBERNETES_SERVICE_HOST:-}" ]; then
+        targets="$targets ${KUBERNETES_SERVICE_HOST}:${KUBERNETES_SERVICE_PORT:-443}"
+    fi
+fi
+jobs=""
+for target in $targets; do
+    probe "$target" &
+    jobs="$jobs $!=$target"
+done
+open=""
+for job in $jobs; do
+    if wait "${job%%=*}"; then
+        open="$open ${job#*=}"
+    fi
+done
+if [ -n "$open" ]; then
+    printf 'egress open:%s\n' "$open"
+    exit 1
+fi
+printf 'egress blocked\n'
+"""
 
 _COMMAND_EXEC_SCRIPT = r"""
 set -eu
@@ -221,10 +264,19 @@ class KubernetesTaskRuntime:
                 requests=quantities,
                 limits=limits,
             ),
+            security_context=client.V1SecurityContext(
+                privileged=False,
+                allow_privilege_escalation=self.config.allow_privilege_escalation,
+                capabilities=client.V1Capabilities(drop=["NET_RAW"]),
+                seccomp_profile=client.V1SeccompProfile(type="RuntimeDefault"),
+            ),
         )
         spec_kwargs: dict[str, Any] = {
             "containers": [container],
             "restart_policy": "Never",
+            "automount_service_account_token": (
+                self.config.automount_service_account_token
+            ),
             "active_deadline_seconds": self.config.pod_lifetime_sec
             or (
                 int(self.task["agent_timeout_sec"])
@@ -357,7 +409,13 @@ class KubernetesTaskRuntime:
         *,
         timeout: float = 120,
         workdir: str | None = None,
+        errors: str = "replace",
     ) -> tuple[str, int]:
+        """Run ``command`` in the task pod.
+
+        ``errors`` is the UTF-8 decoding policy for the output; pass
+        ``"surrogateescape"`` when the exact bytes matter, such as patches.
+        """
         if not isinstance(command, str) or "\0" in command:
             raise ValueError("command must be a string without NUL bytes")
         if (
@@ -419,7 +477,7 @@ class KubernetesTaskRuntime:
                 exc,
             )
         result = self._wait_for_command(command_id, deadline)
-        output = self._read_command_output(command_id, result)
+        output = self._read_command_output(command_id, result, errors=errors)
         try:
             self._command_request("cleanup", command_id)
         except PodExecutionError as exc:
@@ -520,7 +578,9 @@ class KubernetesTaskRuntime:
                 time.sleep(attempt + 1)
         raise AssertionError("command control attempts exhausted")
 
-    def _read_command_output(self, command_id: str, result: dict[str, Any]) -> str:
+    def _read_command_output(
+        self, command_id: str, result: dict[str, Any], *, errors: str = "replace"
+    ) -> str:
         for attempt in range(_COMMAND_CONTROL_ATTEMPTS):
             output = bytearray()
             size = result["output_size"]
@@ -532,7 +592,7 @@ class KubernetesTaskRuntime:
                 )
                 output.extend(_decode_output_chunk(chunk, offset, length))
             if sha256(output).hexdigest() == result["sha256"]:
-                return output.decode("utf-8", errors="replace")
+                return output.decode("utf-8", errors=errors)
             self.logger.warning(
                 "Command %s output checksum mismatch on read %s/%s",
                 command_id,
@@ -752,6 +812,7 @@ class KubernetesTaskRuntime:
             f"rc=$?; git -C {repo} reset --mixed HEAD >/dev/null 2>&1; "
             f"exit $rc",
             workdir="/",
+            errors="surrogateescape",
         )
         if exit_code != 0:
             raise RuntimeError(f"failed to capture patch: {output[-2000:]}")
@@ -867,7 +928,7 @@ class KubernetesTaskRuntime:
             prefix="frognano-patch-eval-verified-"
         ) as directory:
             patch_path = Path(directory) / "fix.patch"
-            patch_path.write_text(patch, encoding="utf-8")
+            patch_path.write_text(patch, encoding="utf-8", errors="surrogateescape")
             self.copy_to_container(patch_path, "/workspace/fix.patch")
         output, exit_code = self.run(
             "bash fix-run.sh",
@@ -896,7 +957,32 @@ class KubernetesTaskRuntime:
         except client.exceptions.ApiException as exc:
             if exc.status != 409:
                 raise
-        time.sleep(2)
+        self._verify_network_isolation()
+
+    def _verify_network_isolation(self) -> None:
+        deadline = time.monotonic() + _EGRESS_VERIFY_TIMEOUT
+        while True:
+            output, exit_code = self._exec(
+                ["/bin/bash", "-c", _EGRESS_PROBE],
+                timeout=30,
+                operation="network isolation check",
+            )
+            if exit_code == 0 and "egress blocked" in output:
+                return
+            if exit_code != 1 or "egress open" not in output:
+                raise RuntimeError(
+                    f"network isolation check failed in pod {self.pod_name} "
+                    f"with exit code {exit_code}: {output[-2000:]}"
+                )
+            if time.monotonic() >= deadline:
+                raise RuntimeError(
+                    f"NetworkPolicy {self._network_policy_name} did not block "
+                    f"egress from pod {self.namespace}/{self.pod_name} within "
+                    f"{_EGRESS_VERIFY_TIMEOUT}s ({output.strip()}); the cluster "
+                    "network plugin may not enforce NetworkPolicy, so this "
+                    "no-network task would run with network access"
+                )
+            time.sleep(_EGRESS_VERIFY_INTERVAL)
 
     def recreate(self, *, verifier: bool = False) -> None:
         old_pod_name = self.pod_name

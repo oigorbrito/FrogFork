@@ -15,7 +15,7 @@ _ENV_RE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-(.*?))?\}")
 def _expand(value: Any) -> Any:
     if isinstance(value, str):
         expanded = _ENV_RE.sub(
-            lambda match: os.environ.get(match.group(1), match.group(2) or ""),
+            lambda match: os.environ.get(match.group(1)) or match.group(2) or "",
             value,
         )
         return os.path.expanduser(os.path.expandvars(expanded))
@@ -70,6 +70,8 @@ class KubernetesConfig:
     pod_lifetime_sec: int | None = None
     service_account: str | None = None
     pull_secret: str | None = None
+    automount_service_account_token: bool = False
+    allow_privilege_escalation: bool = False
     pod_start_timeout_sec: int = 900
     keep_pods: bool = False
     labels: dict[str, str] = field(default_factory=dict)
@@ -93,6 +95,12 @@ class KubernetesConfig:
             ),
             service_account=value.get("service_account"),
             pull_secret=value.get("pull_secret"),
+            automount_service_account_token=_bool(
+                value.get("automount_service_account_token", False)
+            ),
+            allow_privilege_escalation=_bool(
+                value.get("allow_privilege_escalation", False)
+            ),
             pod_start_timeout_sec=int(value.get("pod_start_timeout_sec", 900)),
             keep_pods=bool(value.get("keep_pods", False)),
             labels={
@@ -228,6 +236,17 @@ class EvalConfig:
         if config.resume_retry_error_contains is not None and not config.resume:
             raise ValueError("resume_retry_error_contains requires resume: true")
         return config
+
+
+def _bool(value: Any) -> bool:
+    if isinstance(value, bool):
+        return value
+    text = str(value).strip().lower()
+    if text in {"1", "true", "yes", "on"}:
+        return True
+    if text in {"", "0", "false", "no", "off"}:
+        return False
+    raise ValueError(f"expected a boolean value, got {value!r}")
 
 
 def _optional_string(value: Any) -> str | None:

@@ -59,8 +59,3 @@ addopts = [
     "--cov-report=term-missing",
     "--cov-fail-under=85",
 ]
-
-[tool.coverage.run]
-omit = [
-    "frognano/runtimes/kubernetes.py",
-]

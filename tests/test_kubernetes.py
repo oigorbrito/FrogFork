@@ -85,14 +85,15 @@ def test_get_patch_resets_index_after_capture() -> None:
     runtime.task = {"repo_path": "/testbed"}
     commands = []
 
-    def run(command, *, timeout=120, workdir=None):
-        commands.append(command)
+    def run(command, *, timeout=120, workdir=None, errors="replace"):
+        commands.append((command, errors))
         return "diff --git a/file b/file", 0
 
     runtime.run = run
 
     assert runtime.get_patch().startswith("diff --git")
-    assert "git -C /testbed reset --mixed HEAD" in commands[0]
+    assert "git -C /testbed reset --mixed HEAD" in commands[0][0]
+    assert commands[0][1] == "surrogateescape"
 
 
 @pytest.mark.parametrize(
