@@ -196,11 +196,16 @@ class LeafAgent:
             tool_messages: list[dict[str, Any]] = []
             try:
                 for call in tool_calls:
-                    arguments = _parse_arguments(call.function.arguments)
-                    observation = environment.execute(
-                        call.function.name,
-                        arguments,
+                    arguments, argument_error = _parse_arguments(
+                        call.function.arguments
                     )
+                    if argument_error is not None:
+                        observation = argument_error
+                    else:
+                        observation = environment.execute(
+                            call.function.name,
+                            arguments,
+                        )
                     tool_message = {
                         "role": "tool",
                         "tool_call_id": call.id,
@@ -308,14 +313,23 @@ def _is_context_overflow(error: Exception) -> bool:
     ) or ("context length" in message and "exceed" in message)
 
 
-def _parse_arguments(raw: str | None) -> dict[str, Any]:
+def _parse_arguments(raw: str | None) -> tuple[dict[str, Any], str | None]:
+    """Return the tool arguments, or an error for the model when they are invalid."""
     if not raw:
-        return {}
+        return {}, None
     try:
         value = json.loads(raw)
-    except (json.JSONDecodeError, TypeError):
-        return {}
-    return value if isinstance(value, dict) else {}
+    except (json.JSONDecodeError, TypeError) as exc:
+        return {}, (
+            f"Invalid tool call arguments: {exc}. "
+            "Arguments must be a JSON object; the tool was not run."
+        )
+    if not isinstance(value, dict):
+        return {}, (
+            f"Invalid tool call arguments: expected a JSON object, got "
+            f"{type(value).__name__}. The tool was not run."
+        )
+    return value, None
 
 
 def _usage_total(usage: Any) -> int:

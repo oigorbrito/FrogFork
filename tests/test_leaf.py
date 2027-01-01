@@ -308,7 +308,27 @@ def test_leaf_turns_malformed_tool_arguments_into_tool_observation() -> None:
     ).run(environment, instance_id="task", seed=0)
 
     assert trajectory["exit_reason"] == "agent"
-    assert environment.calls[0] == ("Read", {})
+    assert environment.calls == []
+    observation = trajectory["steps"][0]["observations"][0]["observation"]
+    assert observation.startswith("Invalid tool call arguments:")
+    assert "the tool was not run" in observation
+
+
+@pytest.mark.parametrize("arguments", ["[1, 2]", '"text"', "null"])
+def test_leaf_reports_non_object_tool_arguments(arguments) -> None:
+    call = SimpleNamespace(
+        id="call-1",
+        function=SimpleNamespace(name="Read", arguments=arguments),
+    )
+    environment = FakeEnvironment()
+    trajectory = LeafAgent(
+        _config(),
+        client=FakeClient([_response(tool_calls=[call]), _response(content="Done.")]),
+    ).run(environment, instance_id="task", seed=0)
+
+    assert environment.calls == []
+    observation = trajectory["steps"][0]["observations"][0]["observation"]
+    assert "expected a JSON object" in observation
 
 
 def test_leaf_context_accounting_includes_tool_observations() -> None:
@@ -858,3 +878,58 @@ def test_openai_client_builds_tool_call_request(monkeypatch, token_limit) -> Non
         assert requests[0]["max_completion_tokens"] == expected
     assert requests[0]["extra_body"] == {"top_p": 0.9}
     assert requests[0]["parallel_tool_calls"] is False
+
+
+@pytest.mark.parametrize(
+    "arguments,expected,exec_timeout",
+    [
+        ({"timeout": 1800}, 1800.0, 1860),
+        ({"timeout": 1001}, 1001.0, 1061),
+        ({"timeout": 30}, 30.0, 90),
+        ({"timeout": 0}, 0.1, 60),
+        ({"timeout_ms": 1500}, 1.5, 61),
+    ],
+)
+def test_bash_timeout_follows_schema_seconds(arguments, expected, exec_timeout):
+    from frognano.harness.leaf.environment import _timeout
+    from frognano.harness.leaf.tool_runner import _timeout_seconds
+
+    assert _timeout_seconds(arguments) == expected
+    assert _timeout("Bash", arguments) == exec_timeout
+
+
+def test_tool_runner_passes_long_bash_timeout_to_subprocess(
+    tmp_path, monkeypatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    seen = {}
+
+    def fake_run(*args, **kwargs):
+        seen["timeout"] = kwargs["timeout"]
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    run_tool("Bash", {"command": "make test", "timeout": 1800})
+
+    assert seen["timeout"] == 1800.0
+
+
+def test_tool_runner_edit_preserves_bytes_that_are_not_utf8(
+    tmp_path, monkeypatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    path = tmp_path / "legacy.py"
+    original = "# café\nvalue = 1\n".encode("latin-1") + b"\xff\xfe\n"
+    path.write_bytes(original)
+
+    result = run_tool(
+        "Edit",
+        {
+            "file_path": "legacy.py",
+            "old_string": "value = 1",
+            "new_string": "value = 2",
+        },
+    )
+
+    assert result.startswith("Edited")
+    assert path.read_bytes() == original.replace(b"value = 1", b"value = 2")

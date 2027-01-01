@@ -140,6 +140,4 @@ def _timeout(name: str, arguments: dict[str, Any]) -> int:
     else:
         raw = arguments.get("timeout")
         value = 120.0 if raw is None else float(raw)
-        if value > 1000:
-            value /= 1000.0
     return max(1, int(max(0.1, value)) + 60)
