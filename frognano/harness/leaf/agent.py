@@ -6,6 +6,7 @@ import json
 import logging
 import math
 import os
+import threading
 import time
 import uuid
 from dataclasses import dataclass
@@ -19,7 +20,24 @@ from frognano.harness.leaf.environment import LeafEnvironment
 from frognano.harness.leaf.tools import OPENAI_TOOLS, SYSTEM_PROMPT
 
 _LENGTH_FINISH_REASONS = frozenset({"length", "max_tokens", "max_new_tokens"})
+# Response fields that carry the model's thinking. SGLang reports it as
+# ``reasoning_content``; Ollama's /v1 endpoint (and some vLLM versions) use
+# ``reasoning``. Leaf records it as ``reasoning_content`` either way.
+_REASONING_FIELDS = ("reasoning_content", "reasoning")
+# Wording of context-overflow rejections. The first group is OpenAI/SGLang/vLLM;
+# the last two were recorded from Ollama's /v1 endpoint and llama.cpp's server,
+# which otherwise end the episode as ``llm_query_error`` instead of
+# ``max_context_len``.
+_CONTEXT_OVERFLOW_MARKERS = (
+    "context_length_exceeded",
+    "reduce the length",
+    "maximum context length",
+    "the prompt is longer than the context length",
+    "exceeds the available context size",
+)
 logger = logging.getLogger(__name__)
+_REQUEST_SLOTS: dict[tuple[str, int], threading.BoundedSemaphore] = {}
+_REQUEST_SLOTS_LOCK = threading.Lock()
 
 
 class ChatClient(Protocol):
@@ -45,6 +63,14 @@ class LeafConfig:
     max_context_tokens: int = 65536
     max_total_time_sec: int | None = None
     extra_body: dict[str, Any] | None = None
+    # Name under which earlier turns' thinking is sent back to the endpoint.
+    # ``reasoning_content`` matches SGLang; Ollama reads ``reasoning``.
+    reasoning_history_field: str = "reasoning_content"
+    # Caps the requests that all Leaf clients of this process have in flight
+    # to one endpoint. Time spent waiting for a slot is left out of
+    # ``max_total_time_sec``, so a single local GPU shared by several workers
+    # does not eat the agent's time budget. ``None`` sends every request at once.
+    max_concurrent_requests: int | None = None
 
 
 class OpenAIChatClient:
@@ -53,7 +79,16 @@ class OpenAIChatClient:
             from openai import OpenAI
         except ImportError as exc:
             raise RuntimeError("openai is required; install FrogNano") from exc
+        if config.reasoning_history_field not in _REASONING_FIELDS:
+            raise ValueError(
+                "reasoning_history_field must be one of " + ", ".join(_REASONING_FIELDS)
+            )
+        if config.max_concurrent_requests is not None and (
+            config.max_concurrent_requests <= 0
+        ):
+            raise ValueError("max_concurrent_requests must be positive")
         self.config = config
+        self.last_queue_wait_sec = 0.0
         self.client = OpenAI(
             api_key=config.api_key,
             base_url=config.base_url,
@@ -69,7 +104,9 @@ class OpenAIChatClient:
     ) -> Any:
         kwargs: dict[str, Any] = {
             "model": self.config.model,
-            "messages": messages,
+            "messages": _history_for_endpoint(
+                messages, self.config.reasoning_history_field
+            ),
             "tools": tools,
             "tool_choice": "auto",
             "temperature": self.config.temperature,
@@ -79,7 +116,44 @@ class OpenAIChatClient:
             kwargs["max_completion_tokens"] = self.config.max_tokens_per_turn
         if self.config.extra_body:
             kwargs["extra_body"] = self.config.extra_body
-        return self.client.chat.completions.create(**kwargs)
+        slots = _request_slots(
+            self.config.base_url, self.config.max_concurrent_requests
+        )
+        if slots is None:
+            self.last_queue_wait_sec = 0.0
+            return self.client.chat.completions.create(**kwargs)
+        waited_from = time.monotonic()
+        with slots:
+            self.last_queue_wait_sec = time.monotonic() - waited_from
+            return self.client.chat.completions.create(**kwargs)
+
+
+def _request_slots(
+    base_url: str, limit: int | None
+) -> threading.BoundedSemaphore | None:
+    if limit is None:
+        return None
+    key = (base_url, limit)
+    with _REQUEST_SLOTS_LOCK:
+        slots = _REQUEST_SLOTS.get(key)
+        if slots is None:
+            slots = _REQUEST_SLOTS[key] = threading.BoundedSemaphore(limit)
+        return slots
+
+
+def _history_for_endpoint(
+    messages: list[dict[str, Any]], reasoning_field: str
+) -> list[dict[str, Any]]:
+    """Return ``messages`` with recorded thinking under ``reasoning_field``."""
+    if reasoning_field == "reasoning_content":
+        return messages
+    converted = []
+    for message in messages:
+        if "reasoning_content" in message:
+            message = dict(message)
+            message[reasoning_field] = message.pop("reasoning_content")
+        converted.append(message)
+    return converted
 
 
 class LeafAgent:
@@ -112,6 +186,7 @@ class LeafAgent:
         context_tokens = 0
         final_message = ""
         step_count = 0
+        queue_wait_sec = 0.0
 
         def trajectory(
             *,
@@ -133,6 +208,7 @@ class LeafAgent:
                 "final_message": final_message,
                 "context_tokens": context_tokens,
                 "elapsed_sec": time.monotonic() - started,
+                "queue_wait_sec": queue_wait_sec,
                 "output_patch": output_patch,
                 "partial": partial,
             }
@@ -152,7 +228,8 @@ class LeafAgent:
                 break
             if (
                 self.config.max_total_time_sec is not None
-                and time.monotonic() - started >= self.config.max_total_time_sec
+                and time.monotonic() - started - queue_wait_sec
+                >= self.config.max_total_time_sec
             ):
                 exit_reason = "max_time"
                 break
@@ -160,6 +237,7 @@ class LeafAgent:
             try:
                 response = self.client.complete(messages, tools=OPENAI_TOOLS)
             except Exception as exc:
+                queue_wait_sec += _queue_wait(self.client)
                 if _is_context_overflow(exc):
                     exit_reason = "max_context_len"
                     logger.warning("Leaf reached the model context limit: %s", exc)
@@ -167,6 +245,7 @@ class LeafAgent:
                     exit_reason = "llm_query_error"
                     error = f"{type(exc).__name__}: {exc}"
                 break
+            queue_wait_sec += _queue_wait(self.client)
             choice = response.choices[0]
             message = choice.message
             assistant = _message_dict(message)
@@ -288,10 +367,22 @@ def _message_dict(message: Any) -> dict[str, Any]:
             }
             for call in tool_calls
         ]
-    reasoning = getattr(message, "reasoning_content", None)
-    if reasoning:
-        result["reasoning_content"] = reasoning
+    for field in _REASONING_FIELDS:
+        reasoning = getattr(message, field, None)
+        if not reasoning:
+            # The OpenAI SDK keeps fields it does not model in ``model_extra``.
+            reasoning = (getattr(message, "model_extra", None) or {}).get(field)
+        if isinstance(reasoning, str) and reasoning:
+            result["reasoning_content"] = reasoning
+            break
     return result
+
+
+def _queue_wait(client: Any) -> float:
+    value = getattr(client, "last_queue_wait_sec", 0.0)
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return 0.0
+    return max(0.0, float(value))
 
 
 def _is_length_finish(choice: Any) -> bool:
@@ -303,14 +394,9 @@ def _is_length_finish(choice: Any) -> bool:
 
 def _is_context_overflow(error: Exception) -> bool:
     message = str(error).lower()
-    return any(
-        marker in message
-        for marker in (
-            "context_length_exceeded",
-            "reduce the length",
-            "maximum context length",
-        )
-    ) or ("context length" in message and "exceed" in message)
+    return any(marker in message for marker in _CONTEXT_OVERFLOW_MARKERS) or (
+        "context length" in message and "exceed" in message
+    )
 
 
 def _parse_arguments(raw: str | None) -> tuple[dict[str, Any], str | None]:
