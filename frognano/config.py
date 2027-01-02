@@ -37,6 +37,8 @@ class ModelConfig:
     max_retries: int = 5
     parallel_tool_calls: bool = True
     extra_body: dict[str, Any] = field(default_factory=dict)
+    reasoning_history_field: str = "reasoning_content"
+    max_concurrent_requests: int | None = None
 
     @classmethod
     def from_dict(cls, value: dict[str, Any]) -> "ModelConfig":
@@ -45,6 +47,20 @@ class ModelConfig:
         if not name or not base_url:
             raise ValueError("model.name and model.base_url are required")
         max_tokens = value.get("max_tokens_per_turn", DEFAULT_MAX_TOKENS_PER_TURN)
+        reasoning_field = str(
+            value.get("reasoning_history_field") or "reasoning_content"
+        ).strip()
+        if reasoning_field not in {"reasoning_content", "reasoning"}:
+            raise ValueError(
+                "model.reasoning_history_field must be reasoning_content or reasoning"
+            )
+        concurrency = value.get("max_concurrent_requests")
+        if concurrency in ("", None):
+            concurrency = None
+        else:
+            concurrency = int(concurrency)
+            if concurrency <= 0:
+                raise ValueError("model.max_concurrent_requests must be positive")
         return cls(
             name=name,
             base_url=base_url.rstrip("/"),
@@ -57,6 +73,8 @@ class ModelConfig:
             max_retries=int(value.get("max_retries", 5)),
             parallel_tool_calls=bool(value.get("parallel_tool_calls", True)),
             extra_body=dict(value.get("extra_body") or {}),
+            reasoning_history_field=reasoning_field,
+            max_concurrent_requests=concurrency,
         )
 
 
@@ -114,6 +132,83 @@ class KubernetesConfig:
 
 
 @dataclass(frozen=True)
+class DockerConfig:
+    """Settings for ``runtime: docker``, which runs each attempt in one local
+    container through a docker-compatible CLI instead of a Kubernetes pod."""
+
+    cli: str = "docker"
+    network: str = "bridge"
+    image_registry: str | None = None
+    memory_limit: str | None = None
+    container_lifetime_sec: int | None = None
+    pull: str = "missing"
+    allow_privilege_escalation: bool = False
+    pids_limit: int | None = 4096
+    start_timeout_sec: int = 900
+    keep_containers: bool = False
+    labels: dict[str, str] = field(default_factory=dict)
+
+    @property
+    def namespace(self) -> str:
+        """Stands in for the Kubernetes namespace in shared runtime messages."""
+        return "docker"
+
+    @classmethod
+    def from_dict(cls, value: dict[str, Any]) -> "DockerConfig":
+        pull = str(value.get("pull") or "missing").strip().lower()
+        if pull not in {"always", "missing", "never"}:
+            raise ValueError("docker.pull must be always, missing or never")
+        network = str(value.get("network") or "bridge").strip()
+        if network in {"host", "none"} or network.startswith("container:"):
+            raise ValueError(
+                "docker.network must be a bridge-type network; use "
+                "agent_network_mode for isolation"
+            )
+        pids_limit = value.get("pids_limit", 4096)
+        config = cls(
+            cli=str(value.get("cli") or "docker").strip(),
+            network=network,
+            image_registry=(
+                str(value["image_registry"]).rstrip("/")
+                if value.get("image_registry")
+                else None
+            ),
+            memory_limit=_optional_string(value.get("memory_limit")),
+            container_lifetime_sec=(
+                int(value["container_lifetime_sec"])
+                if value.get("container_lifetime_sec") is not None
+                else None
+            ),
+            pull=pull,
+            allow_privilege_escalation=_bool(
+                value.get("allow_privilege_escalation", False)
+            ),
+            pids_limit=None if pids_limit in (None, 0, "0") else int(pids_limit),
+            start_timeout_sec=int(value.get("start_timeout_sec", 900)),
+            keep_containers=_bool(value.get("keep_containers", False)),
+            labels={
+                str(key): str(item)
+                for key, item in dict(value.get("labels") or {}).items()
+            },
+        )
+        if not config.cli:
+            raise ValueError("docker.cli must be non-empty")
+        if (
+            config.container_lifetime_sec is not None
+            and config.container_lifetime_sec <= 0
+        ):
+            raise ValueError("container_lifetime_sec must be positive")
+        if config.pids_limit is not None and config.pids_limit < 0:
+            raise ValueError("pids_limit cannot be negative")
+        if config.start_timeout_sec <= 0:
+            raise ValueError("start_timeout_sec must be positive")
+        return config
+
+
+RUNTIMES = ("kubernetes", "docker")
+
+
+@dataclass(frozen=True)
 class WandbConfig:
     entity: str
     project: str
@@ -148,6 +243,8 @@ class EvalConfig:
     output_dir: Path
     model: ModelConfig
     kubernetes: KubernetesConfig
+    runtime: str = "kubernetes"
+    docker: DockerConfig = field(default_factory=DockerConfig)
     image_digest_lock: Path | None = None
     task_ids: tuple[str, ...] = ()
     num_tasks: int | None = None
@@ -184,6 +281,8 @@ class EvalConfig:
             output_dir=Path(str(value.get("output_dir") or "eval-results")),
             model=ModelConfig.from_dict(dict(value.get("model") or {})),
             kubernetes=KubernetesConfig.from_dict(dict(value.get("kubernetes") or {})),
+            runtime=str(value.get("runtime") or "kubernetes").strip().lower(),
+            docker=DockerConfig.from_dict(dict(value.get("docker") or {})),
             image_digest_lock=(
                 _resolve_image_digest_lock(str(value["image_digest_lock"]))
                 if value.get("image_digest_lock")
@@ -210,6 +309,8 @@ class EvalConfig:
                 WandbConfig.from_dict(dict(wandb)) if isinstance(wandb, dict) else None
             ),
         )
+        if config.runtime not in RUNTIMES:
+            raise ValueError(f"runtime must be one of {', '.join(RUNTIMES)}")
         for name in (
             "seeds_per_task",
             "max_workers",
@@ -236,6 +337,13 @@ class EvalConfig:
         if config.resume_retry_error_contains is not None and not config.resume:
             raise ValueError("resume_retry_error_contains requires resume: true")
         return config
+
+    @property
+    def image_registry(self) -> str | None:
+        """Image mirror of the selected runtime."""
+        if self.runtime == "docker":
+            return self.docker.image_registry
+        return self.kubernetes.image_registry
 
 
 def _bool(value: Any) -> bool:

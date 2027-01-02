@@ -19,7 +19,7 @@ from frognano.datasets import load_dataset
 from frognano.datasets.harbor import apply_image_digest_lock
 from frognano.harness.leaf import LeafAgent, LeafConfig
 from frognano.harness.leaf.environment import LeafEnvironment
-from frognano.runtimes import KubernetesTaskRuntime
+from frognano.runtimes import DockerTaskRuntime, KubernetesTaskRuntime
 from frognano.wandb import WandbTracker
 
 logger = logging.getLogger(__name__)
@@ -41,7 +41,7 @@ def run_evaluation(config: EvalConfig) -> dict[str, Any]:
     tasks = load_dataset(
         config.dataset,
         cache_dir=config.cache_dir,
-        image_registry=config.kubernetes.image_registry,
+        image_registry=config.image_registry,
         task_ids=config.task_ids,
         limit=None,
     )
@@ -199,9 +199,9 @@ def _run_job(
                 else int(task["agent_timeout_sec"])
             )
             run_id = f"{seed}-{attempt}-{uuid.uuid4().hex[:6]}"
-            runtime = KubernetesTaskRuntime(
+            runtime = _create_runtime(
+                config,
                 {**task, "agent_timeout_sec": max_total_time},
-                config.kubernetes,
                 run_id=run_id,
             )
             environment = LeafEnvironment(runtime)
@@ -219,6 +219,8 @@ def _run_job(
                     max_context_tokens=config.max_context_tokens,
                     max_total_time_sec=max_total_time,
                     extra_body=config.model.extra_body,
+                    reasoning_history_field=config.model.reasoning_history_field,
+                    max_concurrent_requests=config.model.max_concurrent_requests,
                 )
             )
             trajectory = agent.run(
@@ -290,6 +292,14 @@ def _run_job(
         "error": "\n".join(errors),
         "source": task["source"],
     }
+
+
+def _create_runtime(
+    config: EvalConfig, task: dict[str, Any], *, run_id: str
+) -> KubernetesTaskRuntime:
+    if config.runtime == "docker":
+        return DockerTaskRuntime(task, config.docker, run_id=run_id)
+    return KubernetesTaskRuntime(task, config.kubernetes, run_id=run_id)
 
 
 def _cancelled_result(

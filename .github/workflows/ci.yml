@@ -49,6 +49,15 @@ jobs:
           PYTHONDONTWRITEBYTECODE: "1"
         run: pytest -vv -n 16
 
+      # The runner has a Docker daemon, so the Docker runtime is also checked
+      # against real containers: dropped NET_RAW, no-new-privileges, blocked
+      # egress for no-network tasks, and Leaf tools running inside.
+      - name: Run Docker runtime tests against the runner's daemon
+        env:
+          PYTHONDONTWRITEBYTECODE: "1"
+          FROGNANO_DOCKER_TESTS: "1"
+        run: pytest -vv --no-cov -p no:cacheprovider tests/test_docker.py -k real
+
       - name: Upload coverage report
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
